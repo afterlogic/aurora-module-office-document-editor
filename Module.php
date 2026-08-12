@@ -787,12 +787,16 @@ class Module extends \Aurora\System\Module\AbstractModule
                     $aHashValues = Api::DecodeKeyValues($sHash);
 
                     $prevState = Api::skipCheckUserRole(true);
-                    $oFileInfo = FilesModule::Decorator()->GetFileInfo(
-                        $aHashValues['UserId'],
-                        $aHashValues['Type'],
-                        $aHashValues['Path'],
-                        $aHashValues['Name']
-                    );
+                    try {
+                        $oFileInfo = FilesModule::Decorator()->GetFileInfo(
+                            $aHashValues['UserId'],
+                            $aHashValues['Type'],
+                            $aHashValues['Path'],
+                            $aHashValues['Name']
+                        );
+                    } finally {
+                        Api::skipCheckUserRole($prevState);
+                    }
                     if ($oFileInfo instanceof FileItem && $this->isOfficeDocument($oFileInfo->Name)) {
                         if ((isset($oFileInfo->ExtendedProps['SharedWithMeAccess']) && (int) $oFileInfo->ExtendedProps['SharedWithMeAccess'] === \Afterlogic\DAV\FS\Permission::Write) || !isset($oFileInfo->ExtendedProps['SharedWithMeAccess'])
                             && !$this->isReadOnlyDocument($oFileInfo->Name)) {
