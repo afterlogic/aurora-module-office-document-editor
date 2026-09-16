@@ -388,6 +388,14 @@ class Module extends \Aurora\System\Module\AbstractModule
                 $lang = \Aurora\System\Utils::ConvertLanguageNameToShort($oUser->Language);
             }
 
+            $actionLink = null;
+            if (!empty($_GET["actionLink"]) && is_string($_GET["actionLink"]) && strlen($_GET["actionLink"]) <= 2048) {
+                $mDecodedActionLink = json_decode($_GET["actionLink"], true, 8);
+                if (json_last_error() === JSON_ERROR_NONE) {
+                    $actionLink = $mDecodedActionLink;
+                }
+            }
+
             $config = [
                 "type" => Api::IsMobileApplication() ? "mobile" : 'desktop',
                 "documentType" => $this->getDocumentType($filename),
@@ -413,7 +421,7 @@ class Module extends \Aurora\System\Module\AbstractModule
                     ]
                 ],
                 "editorConfig" => [
-                    "actionLink" => empty($_GET["actionLink"]) ? null : json_decode($_GET["actionLink"]),
+                    "actionLink" => $actionLink,
                     "mode" => $mode,
                     "lang" => $lang,
                     "callbackUrl" => $callbackUrl,
