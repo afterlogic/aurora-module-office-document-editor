@@ -277,6 +277,7 @@ class Module extends \Aurora\System\Module\AbstractModule
         $filename = null;
         $sHash = null;
         $aHashValues = [];
+        $oFileInfo = null;
         $docKey = null;
         $lastModified = time();
         $aHistory = [];
@@ -318,7 +319,6 @@ class Module extends \Aurora\System\Module\AbstractModule
             }
 
             $sHash = Api::EncodeKeyValues($aHashValues);
-            $oFileInfo = null;
             try {
                 if (isset($aHashValues['UserId'], $aHashValues['Type'], $aHashValues['Path'], $aHashValues['Id'])) {
                     $oFileInfo = FilesModule::Decorator()->GetFileInfo(
@@ -379,7 +379,16 @@ class Module extends \Aurora\System\Module\AbstractModule
 
         $serverPath = $this->oModuleSettings->DocumentServerUrl;
 
-        $callbackUrl = $sFullUrl . '?ode-callback/' . $sHash;
+        $callbackUrl = $sFullUrl . '?ode-callback';
+        if ($mode === 'edit' && $oUser && $oFileInfo instanceof FileItem) {
+            $callbackUrl .= '/' . Api::EncodeKeyValues([
+                'UserId' => $aHashValues['UserId'],
+                'Type' => $aHashValues['Type'],
+                'Path' => $aHashValues['Path'],
+                'Name' => $oFileInfo->Name,
+                'OnlyOfficeDocumentKey' => $docKey
+            ]);
+        }
 
         if (isset($fileuri) && $serverPath) {
             if ($oUser) {
@@ -555,7 +564,7 @@ class Module extends \Aurora\System\Module\AbstractModule
                         $sConvertedDocumentUri
                     );
                     if (!empty($sConvertedDocumentUri)) {
-                        $rData = \file_get_contents($sConvertedDocumentUri);
+                        $rData = $this->downloadDocumentServerFile($sConvertedDocumentUri);
                         if ($rData !== false) {
                             $sNewFileName = FilesModule::Decorator()->GetNonExistentFileName(
                                 Api::getAuthenticatedUserId(),
@@ -605,6 +614,49 @@ class Module extends \Aurora\System\Module\AbstractModule
         );
 
         return Api::EncodeKeyValues($aValues);
+    }
+
+    protected function downloadDocumentServerFile($url)
+    {
+        if (!\is_string($url) || \str_contains($url, '\\') || \preg_match('/[\x00-\x20\x7f]/', $url)) {
+            return false;
+        }
+
+        $server = \parse_url((string) $this->oModuleSettings->DocumentServerUrl);
+        $source = \parse_url($url);
+        if (!isset($server['scheme'], $server['host'], $source['scheme'], $source['host']) ||
+            isset($source['user']) || isset($source['pass']) || isset($source['fragment'])) {
+            return false;
+        }
+
+        $scheme = \strtolower($source['scheme']);
+        $defaultPort = $scheme === 'https' ? 443 : 80;
+        if (!\in_array($scheme, ['http', 'https'], true) || $scheme !== \strtolower($server['scheme']) ||
+            \strcasecmp($source['host'], $server['host']) !== 0 ||
+            ($source['port'] ?? $defaultPort) !== ($server['port'] ?? $defaultPort)) {
+            return false;
+        }
+
+        $serverPath = \rtrim(\rawurldecode($server['path'] ?? ''), '/');
+        $sourcePath = \rawurldecode($source['path'] ?? '/');
+        if (!\str_starts_with($sourcePath, $serverPath . '/') || \str_contains($sourcePath, '\\') ||
+            \preg_match('~(?:^|/)\.{1,2}(?:/|$)|\x00~', $sourcePath)) {
+            return false;
+        }
+
+        $request = \curl_init($url);
+        \curl_setopt_array($request, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_FOLLOWLOCATION => false,
+            CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
+            CURLOPT_CONNECTTIMEOUT => 10,
+            CURLOPT_LOW_SPEED_LIMIT => 1,
+            CURLOPT_LOW_SPEED_TIME => \max(1, (int) \ini_get('default_socket_timeout'))
+        ]);
+        $content = \curl_exec($request);
+        $status = \curl_getinfo($request, CURLINFO_RESPONSE_CODE);
+
+        return $status === 200 ? $content : false;
     }
 
     protected function GetConvertedUri($document_uri, $from_extension, $to_extension, $document_revision_id, $is_async, &$converted_document_uri)
@@ -747,123 +799,128 @@ class Module extends \Aurora\System\Module\AbstractModule
 
     public function EntryCallback()
     {
-        $result = ["error" => 0];
+        $body = \file_get_contents('php://input');
+        $data = $body === false ? null : \json_decode($body, true);
+        if (!\is_array($data)) {
+            return '{"error":1}';
+        }
 
-        if (($body_stream = file_get_contents("php://input")) === false) {
-            $result["error"] = "Bad Request";
-        } else {
-            $data = json_decode($body_stream, true);
-
+        $oJwt = new Classes\JwtManager($this->oModuleSettings->Secret);
+        if ($oJwt->isJwtEnabled()) {
             if (isset($data['token'])) {
-                Api::AddSecret($data['token']);
-            }
-            Api::Log($body_stream);
-
-            $oJwt = new Classes\JwtManager($this->oModuleSettings->Secret);
-            if ($oJwt->isJwtEnabled()) {
-                $inHeader = false;
-                $token = "";
-                if (!empty($data["token"])) {
-                    $token = $oJwt->jwtDecode($data["token"]);
-                } elseif (!empty($_SERVER['HTTP_AUTHORIZATION'])) {
-                    $token = $oJwt->jwtDecode(substr($_SERVER['HTTP_AUTHORIZATION'], strlen("Bearer ")));
-                    $inHeader = true;
-                } else {
-                    $result["error"] = "Expected JWT";
-                }
-                if (empty($token)) {
-                    $result["error"] = "Invalid JWT signature";
-                } else {
-                    $data = json_decode($token, true);
-                    if ($inHeader) {
-                        $data = $data["payload"];
-                    }
-                }
-            }
-
-            if ($data["status"] == 2 || $data["status"] == 6) {
-                $sHash = (string) \Aurora\System\Router::getItemByIndex(1, '');
-                if (!empty($sHash)) {
-                    $aHashValues = Api::DecodeKeyValues($sHash);
-
-                    $prevState = Api::skipCheckUserRole(true);
-                    try {
-                        $oFileInfo = FilesModule::Decorator()->GetFileInfo(
-                            $aHashValues['UserId'],
-                            $aHashValues['Type'],
-                            $aHashValues['Path'],
-                            $aHashValues['Name']
-                        );
-                    } finally {
-                        Api::skipCheckUserRole($prevState);
-                    }
-                    if ($oFileInfo instanceof FileItem && $this->isOfficeDocument($oFileInfo->Name)) {
-                        if ((isset($oFileInfo->ExtendedProps['SharedWithMeAccess']) && (int) $oFileInfo->ExtendedProps['SharedWithMeAccess'] === \Afterlogic\DAV\FS\Permission::Write) || !isset($oFileInfo->ExtendedProps['SharedWithMeAccess'])
-                            && !$this->isReadOnlyDocument($oFileInfo->Name)) {
-                            $rData = \file_get_contents($data["url"]);
-                            if ($rData !== false) {
-                                if ($this->oModuleSettings->EnableHistory && $data["status"] == 2) {
-                                    if ($this->isTrustedRequest()) {
-                                        $iUserId = isset($aHashValues['UserId']) ? $aHashValues['UserId'] : null;
-                                        if (isset($iUserId)) {
-                                            Server::setUser(Api::getUserPublicIdById($iUserId));
-                                        }
-                                    }
-                                    $histDir = $this->getHistoryDir($oFileInfo, true);
-                                    if ($histDir) {
-                                        $curVer = $histDir->getFileVersion();
-                                        $verDir = $histDir->getVersionDir($curVer + 1, true);
-                                        $ext = strtolower(pathinfo($oFileInfo->Name, PATHINFO_EXTENSION));
-
-                                        list(, $sOwnerUserPublicId) = split($verDir->getOwner());
-                                        $iOwnerUserId = Api::getUserIdByPublicId($sOwnerUserPublicId);
-
-                                        if (!isset($oFileInfo->ExtendedProps['Created']) && $curVer == 0) {
-                                            FilesModule::Decorator()->UpdateExtendedProps(
-                                                $iOwnerUserId,
-                                                $aHashValues['Type'],
-                                                $oFileInfo->Path,
-                                                $oFileInfo->Name,
-                                                [
-                                                    'Created' => $oFileInfo->LastModified
-                                                ]
-                                            );
-                                        }
-
-                                        $fileContent = FilesModule::Decorator()->GetFileContent(
-                                            $aHashValues['UserId'],
-                                            $aHashValues['Type'],
-                                            $aHashValues['Path'],
-                                            $aHashValues['Name']
-                                        );
-                                        $verDir->createFile('prev.' . $ext, $fileContent);
-                                        $prevChild = $verDir->getChild('prev.' . $ext);
-                                        if ($prevChild) {
-                                            $mExtendedProps = $prevChild->getProperty('ExtendedProps');
-                                            $aExtendedProps = is_array($mExtendedProps) ? $mExtendedProps : [];
-                                            $aExtendedProps['Created'] = $oFileInfo->LastModified;
-
-                                            $prevChild->setProperty('ExtendedProps', $aExtendedProps);
-                                        }
-                                        $this->updateHistory($verDir, $data);
-                                    }
-                                }
-
-                                $this->createFile(
-                                    $aHashValues['UserId'],
-                                    $aHashValues['Type'],
-                                    $aHashValues['Path'],
-                                    $aHashValues['Name'],
-                                    $rData
-                                );
-                            }
-                        }
-                    }
-                    Api::skipCheckUserRole($prevState);
-                }
+                $data = \is_string($data['token']) ? \json_decode($oJwt->jwtDecode($data['token']), true) : null;
+            } elseif (\preg_match('/\ABearer\s+(\S+)\z/i', $_SERVER['HTTP_AUTHORIZATION'] ?? '', $matches)) {
+                $claims = \json_decode($oJwt->jwtDecode($matches[1]), true);
+                $data = $claims['payload'] ?? null;
+            } else {
+                $data = null;
             }
         }
-        return json_encode($result);
+
+        if (!\is_array($data) || !isset($data['status'])) {
+            return '{"error":1}';
+        }
+        if (!\in_array($data['status'], [2, 6, '2', '6'], true)) {
+            return '{"error":0}';
+        }
+
+        $sHash = (string) \Aurora\System\Router::getItemByIndex(1, '');
+        $aHashValues = $sHash === '' ? [] : Api::DecodeKeyValues($sHash);
+        if (!isset($aHashValues['OnlyOfficeDocumentKey'], $aHashValues['UserId'], $aHashValues['Type'], $aHashValues['Path'], $aHashValues['Name']) ||
+            ($data['key'] ?? null) !== $aHashValues['OnlyOfficeDocumentKey']) {
+            return '{"error":1}';
+        }
+
+        $prevState = Api::skipCheckUserRole(true);
+        try {
+            $oFileInfo = FilesModule::Decorator()->GetFileInfo(
+                $aHashValues['UserId'],
+                $aHashValues['Type'],
+                $aHashValues['Path'],
+                $aHashValues['Name']
+            );
+        } finally {
+            Api::skipCheckUserRole($prevState);
+        }
+
+        if (!$oFileInfo instanceof FileItem || !$this->isOfficeDocument($oFileInfo->Name) || $this->isReadOnlyDocument($oFileInfo->Name) ||
+            (isset($oFileInfo->ExtendedProps['SharedWithMeAccess']) &&
+                !\in_array((int) $oFileInfo->ExtendedProps['SharedWithMeAccess'], [Permission::Write, Permission::Reshare], true))) {
+            return '{"error":1}';
+        }
+
+        $rData = $this->downloadDocumentServerFile($data['url'] ?? null);
+        if ($rData === false) {
+            return '{"error":1}';
+        }
+
+        if ($this->oModuleSettings->EnableHistory && (int) $data['status'] === 2) {
+            $changesData = null;
+            if (isset($data['changesurl'])) {
+                $changesData = $this->downloadDocumentServerFile($data['changesurl']);
+                if ($changesData === false) {
+                    return '{"error":1}';
+                }
+            }
+            $this->savePreviousVersion($oFileInfo, $aHashValues, $data, $changesData);
+        }
+
+        $saved = $this->createFile(
+            $aHashValues['UserId'],
+            $aHashValues['Type'],
+            $aHashValues['Path'],
+            $aHashValues['Name'],
+            $rData
+        );
+
+        return \json_encode(['error' => $saved ? 0 : 1]);
+    }
+
+    protected function savePreviousVersion($oFileInfo, $aHashValues, $data, $changesData)
+    {
+        if ($this->isTrustedRequest()) {
+            Server::setUser(Api::getUserPublicIdById($aHashValues['UserId']));
+        }
+        $histDir = $this->getHistoryDir($oFileInfo, true);
+        if (!$histDir) {
+            return;
+        }
+
+        $curVer = $histDir->getFileVersion();
+        $verDir = $histDir->getVersionDir($curVer + 1, true);
+        $ext = strtolower(pathinfo($oFileInfo->Name, PATHINFO_EXTENSION));
+
+        list(, $sOwnerUserPublicId) = split($verDir->getOwner());
+        $iOwnerUserId = Api::getUserIdByPublicId($sOwnerUserPublicId);
+
+        if (!isset($oFileInfo->ExtendedProps['Created']) && $curVer == 0) {
+            FilesModule::Decorator()->UpdateExtendedProps(
+                $iOwnerUserId,
+                $aHashValues['Type'],
+                $oFileInfo->Path,
+                $oFileInfo->Name,
+                [
+                    'Created' => $oFileInfo->LastModified
+                ]
+            );
+        }
+
+        $fileContent = FilesModule::Decorator()->GetFileContent(
+            $aHashValues['UserId'],
+            $aHashValues['Type'],
+            $aHashValues['Path'],
+            $aHashValues['Name']
+        );
+        $verDir->createFile('prev.' . $ext, $fileContent);
+        $prevChild = $verDir->getChild('prev.' . $ext);
+        if ($prevChild) {
+            $mExtendedProps = $prevChild->getProperty('ExtendedProps');
+            $aExtendedProps = is_array($mExtendedProps) ? $mExtendedProps : [];
+            $aExtendedProps['Created'] = $oFileInfo->LastModified;
+
+            $prevChild->setProperty('ExtendedProps', $aExtendedProps);
+        }
+        $this->updateHistory($verDir, $data, $changesData);
     }
 
     /**
@@ -1128,17 +1185,14 @@ class Module extends \Aurora\System\Module\AbstractModule
         return $result;
     }
 
-    protected function updateHistory($verDir, $data)
+    protected function updateHistory($verDir, $data, $changesData)
     {
-        if (isset($data["changesurl"])) {
-            $rChangesData = \file_get_contents($data["changesurl"]);
-            if ($rChangesData !== false) {
-                $verDir->createFile('diff.zip', $rChangesData);
-            }
+        if ($changesData !== null) {
+            $verDir->createFile('diff.zip', $changesData);
         }
         $histData = isset($data["changeshistory"]) ? $data["changeshistory"] : '';
         if (empty($histData)) {
-            $histData = json_encode($data["history"], JSON_PRETTY_PRINT);
+            $histData = json_encode($data["history"] ?? [], JSON_PRETTY_PRINT);
         }
         if (!empty($histData)) {
             $verDir->createFile('changes.json', $histData);
